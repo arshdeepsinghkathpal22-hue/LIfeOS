@@ -1,0 +1,14 @@
+﻿{
+  "name": "lifeos",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/domain.test.js tests/ui_smoke.test.js tests/intelligence.test.js tests/capture.test.js tests/recognition.test.js tests/action-engine.test.js tests/context-engine.test.js tests/study-engine.test.js tests/responsibilities.test.js tests/voice-commands.test.js tests/search-commands.test.js tests/capture-rules.test.js"
+  }
+}
+
+
+
+
+

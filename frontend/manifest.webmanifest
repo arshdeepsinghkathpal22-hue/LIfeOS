@@ -1,0 +1,10 @@
+{
+  "name": "LifeOS",
+  "short_name": "LifeOS",
+  "description": "Capture. Understand. Connect. Act.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#181820",
+  "background_color": "#181820"
+}

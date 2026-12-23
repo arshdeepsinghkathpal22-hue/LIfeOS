@@ -1,0 +1,8 @@
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+Pillow>=11,<14
+PyMuPDF>=1.26,<2
+mini-racer>=0.14,<0.15
+tzdata>=2025.2
+argon2-cffi>=25.1,<26
+cryptography>=47,<53

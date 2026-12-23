@@ -1,0 +1,32 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {parseAmount,parseDate,day,addDays,parseUPI,validVpa,applyAction,clean,stats} from '../frontend/js/domain.js';
+import {recognize} from '../frontend/js/recognition.js';
+import {changeReminder,hasReminder,nextReminder,transitionTask} from '../frontend/js/action-engine.js';
+const actions=(text,settings)=>recognize(text,{settings}).actions;
+test('one capture can produce notes, assignment, exam',()=>{let a=actions('Whiteboard lecture BFS DFS\nAssignment due tomorrow\nTest tomorrow',{weekly:true,interval:7});assert.deepEqual(a.map(x=>x.kind),['notes','assignment','exam']);assert.equal(a[0].repeat,7);assert.equal(a[0].due,addDays(day(),7))});
+test('amounts and dates parse without guess',()=>{assert.equal(parseAmount('₹1,500.25'),150025);assert.equal(parseAmount('500 rupaye'),50000);assert.equal(parseAmount('nothing'),null);assert.equal(parseDate('due 2026-02-30'),null);assert.equal(parseDate('due 25 December 2026'),'2026-12-25');assert.equal(parseDate('tomorrow',new Date(2026,11,20)),'2026-12-21')});
+test('UPI QR validates recipient, rejects arbitrary urls',()=>{assert.deepEqual(parseUPI('upi://pay?pa=shop@bank&pn=Shop&am=1500&cu=INR'),{vpa:'shop@bank',payee:'Shop',amount:150000});assert.equal(parseUPI('https://abc.com'),null);assert.equal(validVpa('invalid'),false)});
+test('apply capture creates independent responsibilities and tracks pending separately',()=>{const s=clean();for(const a of actions('Lecture notes BFS\nAssignment due tomorrow\nExam tomorrow'))applyAction(s,a,'cap');assert.equal(stats(s).tasks,3);assert.equal(stats(s).notes,1);s.tasks.find(t=>t.kind==='notes').status='completed';assert.equal(stats(s).tasks,2);assert.equal(stats(s).notes,0)});
+test('refund is an obligation, not spending; bill is outgoing',()=>{let s=clean();let a=actions('Refundable deposit ₹2000')[0];assert.equal(a.kind,'obligation');applyAction(s,a);applyAction(s,actions('Electricity bill amount due ₹1200')[0]);assert.equal(stats(s).recover,200000);assert.equal(s.transactions.length,0)});
+test('QR creates draft, never a completed transaction',()=>{let s=clean();applyAction(s,actions('upi://pay?pa=shop@bank&pn=Shop&am=1500')[0]);assert.equal(s.payments[0].status,'scheduled');assert.equal(s.transactions.length,0);assert.throws(()=>applyAction(s,{kind:'payment',title:'bad',amount:0}))});
+test('pausing and completing stop weekly reminders, and snoozing preserves the deadline',()=>{
+ const state=clean(),today=day();
+ const id=applyAction(state,{kind:'notes',title:'QA notes',repeat:7,due:today});
+ const task=state.tasks.find(item=>item.id===id);
+ changeReminder(state,'tasks',task,'pause',{today});
+ assert.equal(hasReminder(state,'tasks',task),false);
+ changeReminder(state,'tasks',task,'resume',{today});
+ const next=addDays(today,2);
+ changeReminder(state,'tasks',task,'snooze',{date:next,today});
+ assert.equal(task.due,today);
+ assert.equal(nextReminder(task,today),next);
+ transitionTask(state,task,'complete',today);
+ assert.equal(hasReminder(state,'tasks',task),false);
+});
+test('unknown content does not invent responsibility',()=>assert.equal(actions('family portrait').length,0));
+test('capture rejects partial paise and invalid repeat intervals',()=>{
+ assert.equal(parseAmount('Receipt ₹10.005'),null);
+ assert.equal(parseAmount('Receipt 10.005 rupees'),null);
+ assert.throws(()=>applyAction(clean(),{kind:'notes',title:'QA note',repeat:2.5}),/whole days/);
+});
