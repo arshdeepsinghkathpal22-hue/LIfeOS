@@ -1,5 +1,6 @@
 ﻿"""Optional Web Push delivery. The local inbox works without a push provider."""
 import base64
+from database import begin
 import binascii
 import json
 import os
@@ -91,7 +92,7 @@ class WebPush:
         endpoint = subscription["endpoint"]
         with self.notifications.connect() as db:
             ensure_tables(db)
-            db.execute("BEGIN IMMEDIATE")
+            begin(db, write=True)
             count = db.execute("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint!=?", (endpoint,)).fetchone()[0]
             if count >= 12:
                 raise ValueError("Remove an existing browser subscription before adding another.")
@@ -111,7 +112,7 @@ class WebPush:
         current = timestamp(now)
         with self.notifications.connect() as db:
             ensure_tables(db)
-            db.execute("BEGIN IMMEDIATE")
+            begin(db, write=True)
             state = workspace(db)
             settings = state.get("settings", {})
             if quiet_release(now, settings, workspace_zone(settings)) > now:

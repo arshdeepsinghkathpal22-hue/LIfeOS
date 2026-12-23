@@ -1,0 +1,16 @@
+services:
+  lifeos:
+    build: .
+    init: true
+    ports:
+      - "127.0.0.1:${LIFEOS_PORT:-8000}:8000"
+    environment:
+      LIFEGRAPH_ENV: local
+      LIFEGRAPH_REQUIRE_ACCOUNT: "1"
+      LIFEGRAPH_REQUIRE_OCR: "1"
+      LIFEGRAPH_OCR_LANG: eng+hin
+    volumes:
+      - lifeos-test-data:/var/lib/lifeos
+    stop_grace_period: 45s
+volumes:
+  lifeos-test-data:

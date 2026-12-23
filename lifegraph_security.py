@@ -3,6 +3,7 @@ import hashlib
 import re
 import secrets
 import sqlite3
+from database import begin, postgres_connection, postgres_scope
 import time
 import uuid
 from contextlib import contextmanager
@@ -44,29 +45,42 @@ class AccessError(Exception):
 
 
 class Security:
-    def __init__(self, root, required=False, clock=lambda: int(time.time())):
+    def __init__(self, root, required=False, clock=lambda: int(time.time()), database_url=None):
         self.root = root
         self.required = required
         self.clock = clock
         self.dummy = None
+        self.database_url = database_url
+
+    @staticmethod
+    def ensure_schema(connection):
+        for statement in """
+          CREATE TABLE IF NOT EXISTS accounts(user_id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE,
+             password_hash TEXT NOT NULL, workspace TEXT NOT NULL UNIQUE);
+          CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES accounts(user_id) ON DELETE CASCADE,
+             expiry BIGINT NOT NULL, last_seen BIGINT NOT NULL, verified_until BIGINT NOT NULL);
+          CREATE TABLE IF NOT EXISTS login_failures(scope TEXT PRIMARY KEY, attempts INTEGER NOT NULL, since BIGINT NOT NULL);
+          CREATE TABLE IF NOT EXISTS account_flags(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS account_preferences(user_id TEXT PRIMARY KEY REFERENCES accounts(user_id) ON DELETE CASCADE,
+             idle_minutes INTEGER NOT NULL);
+        """.split(";"):
+            if statement.strip():
+                connection.execute(statement)
 
     @contextmanager
     def db(self):
+        if self.database_url:
+            with postgres_connection(self.database_url) as raw, postgres_scope(raw, "lifeos_accounts") as connection:
+                connection.row_factory = sqlite3.Row
+                self.ensure_schema(connection)
+                yield connection
+            return
         connection = sqlite3.connect(self.root / "accounts.sqlite3")
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.executescript("""
-          CREATE TABLE IF NOT EXISTS accounts(user_id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE,
-             password_hash TEXT NOT NULL, workspace TEXT NOT NULL UNIQUE);
-          CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES accounts ON DELETE CASCADE,
-             expiry INTEGER NOT NULL, last_seen INTEGER NOT NULL, verified_until INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS login_failures(scope TEXT PRIMARY KEY, attempts INTEGER NOT NULL, since INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS account_flags(id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS account_preferences(user_id TEXT PRIMARY KEY REFERENCES accounts ON DELETE CASCADE,
-             idle_minutes INTEGER NOT NULL);
-        """)
         try:
+            connection.execute("PRAGMA foreign_keys=ON")
             with connection:
+                self.ensure_schema(connection)
                 yield connection
         finally:
             connection.close()
@@ -102,14 +116,14 @@ class Security:
         digest = PASSWORDS.hash(password)
         userid = uuid.uuid4().hex
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            begin(db, write=True)
             if db.execute("SELECT 1 FROM accounts WHERE username=?", (name,)).fetchone():
                 raise AccessError("This account name is unavailable.", 409)
             # The first registration explicitly adopts the legacy local workspace.
             initialized = db.execute("SELECT 1 FROM account_flags WHERE id=1").fetchone()
             workspace = userid if initialized else ""
             db.execute("INSERT INTO accounts VALUES(?,?,?,?)", (userid, name, digest, workspace))
-            db.execute("INSERT OR IGNORE INTO account_flags VALUES(1,1)")
+            db.execute("INSERT INTO account_flags VALUES(1,1) ON CONFLICT(id) DO NOTHING")
             return self.new_session(db, userid)
 
     def new_session(self, db, user_id):
@@ -135,13 +149,13 @@ class Security:
     def _failure(self, db, scopes, now):
         db.execute("DELETE FROM login_failures WHERE since<=?", (now-FAIL_WINDOW,))
         db.executemany("INSERT INTO login_failures VALUES(?,1,?) "
-                       "ON CONFLICT(scope) DO UPDATE SET attempts=attempts+1", ((scope,now) for scope in scopes))
+                       "ON CONFLICT(scope) DO UPDATE SET attempts=login_failures.attempts+1", ((scope,now) for scope in scopes))
 
     def login(self, username, password, peer="local"):
         name, password = self._credentials(username, password)
         scopes = ("name:"+name, "peer:"+peer)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            begin(db, write=True)
             now = self.clock()
             self._limited(db, scopes, now)
             user = db.execute("SELECT * FROM accounts WHERE username=?", (name,)).fetchone()
@@ -184,7 +198,7 @@ class Security:
         scopes = ("verify:"+session.user_id, "peer:"+peer)
         now = self.clock()
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            begin(db, write=True)
             self._limited(db, scopes, now)
             row = db.execute("SELECT password_hash FROM accounts WHERE user_id=?", (session.user_id,)).fetchone()
             if row and self._verify(row[0], password):

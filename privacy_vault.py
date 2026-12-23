@@ -1,5 +1,6 @@
 ﻿"""Protected capture storage and conservative OCR redaction."""
 import json
+from database import binary_column
 import os
 import re
 from cryptography.fernet import Fernet, InvalidToken
@@ -61,8 +62,8 @@ def redact_capture(record):
 
 
 def ensure_vault(db):
-    db.execute("CREATE TABLE IF NOT EXISTS protected_captures(id TEXT PRIMARY KEY, payload BLOB NOT NULL)")
-    db.execute("CREATE TABLE IF NOT EXISTS protected_files(id TEXT PRIMARY KEY, capture_id TEXT NOT NULL, metadata BLOB NOT NULL)")
+    db.execute(f"CREATE TABLE IF NOT EXISTS protected_captures(id TEXT PRIMARY KEY, payload {binary_column(db)} NOT NULL)")
+    db.execute(f"CREATE TABLE IF NOT EXISTS protected_files(id TEXT PRIMARY KEY, capture_id TEXT NOT NULL, metadata {binary_column(db)} NOT NULL)")
     db.execute("CREATE INDEX IF NOT EXISTS protected_files_owner ON protected_files(capture_id)")
 
 

@@ -185,9 +185,13 @@ LifeConnect derives links from saved event assignments, lecture subjects and cap
 9. Use Voice commands to type "Show incomplete notes" or "Remind me to bring my book tomorrow".
 10. Search locally or export JSON from Settings.
 
+## Deployment preparation
+
+See the [deployment guide](docs/DEPLOYMENT_PREPARATION.md) for Python 3.14, Docker, PostgreSQL, production configuration, and backup and rollback procedures. Local SQLite remains the default.
+
 ## Important limits
 
-- This is a localhost demo. It is not ready for public hosting or real banking data.
+- Local use and container staging have been verified. Hosted deployment and live smoke tests remain pending. Use synthetic records during deployment verification.
 - Ordinary captures and SQLite workspace metadata are stored locally. Encryption applies to documents explicitly protected in the vault. Local accounts are designed for this loopback application.
 - UPI handoff is an unverified prototype path. LifeOS never sends money itself and never collects a PIN, OTP, or biometric. A compatible external UPI app must authorize the payment; any handoff remains unverified. Manual resolution is explicitly labeled, not proof from a bank. No automatic deductions or mandates are implemented.
 - A scheduled date is a reminder to review the payment, not permission to debit funds.

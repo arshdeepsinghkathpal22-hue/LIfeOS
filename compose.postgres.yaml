@@ -1,0 +1,24 @@
+# Explicit overlay for disposable PostgreSQL integration.
+services:
+  lifeos:
+    environment:
+      LIFEGRAPH_DB_BACKEND: postgresql
+      LIFEGRAPH_DATABASE_URL: postgresql://lifeos:${LIFEOS_TEST_DB_PASSWORD:?Set a disposable hex database password}@postgres:5432/lifeos
+    depends_on:
+      postgres:
+        condition: service_healthy
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: lifeos
+      POSTGRES_USER: lifeos
+      POSTGRES_PASSWORD: ${LIFEOS_TEST_DB_PASSWORD:?Set a disposable hex database password}
+    volumes:
+      - lifeos-postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "lifeos", "-d", "lifeos"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+volumes:
+  lifeos-postgres-data:

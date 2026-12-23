@@ -28,3 +28,17 @@ The audit covers all 20 prompt groups. Status applies to each group as a whole. 
 | 20. End-to-end integration | PARTIALLY IMPLEMENTED | The integration report records browser capture to completion, PDF deadline correction, QR review, voice fallback, refund reconciliation and restart checks. | Physical inputs, external delivery and full manual acceptance remain open. |
 
 Native Android, public deployment, production payment verification and unrelated learning or finance platforms are **OUTSIDE APPROVED SCOPE**.
+
+## Prompt 21 completion
+
+The workspace API returns the complete snapshot on first load or after a revision change. An unchanged read can reuse the browser's in-memory snapshot through a workspace-bound validator. Full workspace saves and validation remain in place. Search, graph relationships and dashboard counts continue to operate on complete data.
+
+The scheduler skips repeated candidate scans only during an unchanged idle minute with no pending quiet-hours release. New or changed schedules, due reminders, elapsed minutes and process restarts take the ordinary scheduling path.
+
+New uploads record their known source. Storage reports imported PDFs, PDFs saved from PDF Studio, original and enhanced images, shared-screen captures, protected files and other attachments. Older PDFs and images with unknown origin remain unclassified. Screenshots selected through the ordinary file picker are original images because the application cannot reliably identify how they were created.
+
+Live Tesseract verification remains pending. The setup guide documents the executable and language packs. Production preparation and release validation remain separate work.
+
+## Prompt 22 production preparation
+
+The native SQLite path and single-volume service configuration are ready for local staging checks. See the [deployment guide](DEPLOYMENT_PREPARATION.md) for Docker and Render configuration, health probes, operator-managed registration, scheduler ownership, storage and backup procedures. PostgreSQL uses dedicated account and workspace schemas, durable attachment storage, advisory scheduler leases, and a read-only-source migration to an empty target. See the deployment guide for verified integration results and release limits.

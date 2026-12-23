@@ -90,3 +90,9 @@ test-results/
 .git
 .agents
 .codex
+
+# Additional build-context exclusions. Dockerfile copies only listed source.
+.github/
+docs/
+tests/
+demo/

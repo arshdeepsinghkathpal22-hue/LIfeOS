@@ -1,0 +1,71 @@
+name: LifeOS validation
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: lifeos_ci
+          POSTGRES_PASSWORD: disposable-ci-fixture
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lifeos_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-eng tesseract-ocr-hin fonts-noto-core
+          python -m pip install -r requirements-dev.txt -r requirements-postgres.txt pip-audit
+          python -m pip check
+      - run: git ls-files -z -- '*.js' '*.mjs' | xargs -0 -r -n1 node --check
+      - run: npm test
+      - run: python -m unittest discover -s tests -p 'test_*.py'
+      - name: PostgreSQL migration and regression
+        env:
+          LIFEOS_TEST_POSTGRES_URL: postgresql://lifeos_ci:disposable-ci-fixture@127.0.0.1:5432/postgres
+        run: |
+          python -m unittest discover -s tests -p 'test_postgres.py'
+          python tests/postgres_regression.py
+      - run: node tests/recognition_challenge.mjs
+      - run: python tests/ocr_benchmark.py
+      - run: pip-audit -r requirements.txt -r requirements-push.txt -r requirements-qr.txt -r requirements-postgres.txt
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: docker compose up --build --wait --wait-timeout 120
+      - run: |
+          curl --fail http://127.0.0.1:8000/api/ready
+          docker compose exec -T lifeos tesseract --list-langs
+          work=$(mktemp -d)
+          trap 'rm -f "$work/cookies"; rmdir "$work"' EXIT
+          json=(-H "Content-Type: application/json")
+          credentials='{"username":"ci-fixture","password":"synthetic CI fixture only"}'
+          curl --fail --silent -c "$work/cookies" "${json[@]}" -d "$credentials" http://127.0.0.1:8000/api/account/register
+          attachment=$(curl --fail --silent -b "$work/cookies" "${json[@]}" -d '{"name":"fixture.txt","data":"c3ludGhldGlj"}' http://127.0.0.1:8000/api/files | jq -er .id)
+          docker compose restart lifeos
+          docker compose up --wait --wait-timeout 120
+          curl --fail http://127.0.0.1:8000/api/ready
+          curl --fail --silent -c "$work/cookies" "${json[@]}" -d "$credentials" http://127.0.0.1:8000/api/account/login
+          test "$(curl --fail --silent -b "$work/cookies" "http://127.0.0.1:8000/api/files/$attachment")" = synthetic
+      - if: always()
+        run: docker compose down

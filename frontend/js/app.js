@@ -2,7 +2,7 @@ import {api,createPDF,download,fileData,onAccountRequired,putState,uploadFile} f
 import {auditActions,changeReminder,executeRecognized,planActions,reminderAnchor,reminderClock,setAutomation,snoozeBase,transitionTask} from './action-engine.js';
 import {acceptsAutomaticRule,applyCaptureRule,captureRuleDefaults,configuredRule,ruleSuggestions,updateReviewedSchedule} from './capture-rules.js';
 import {MAX_PAGES,browserQR,canvasFile,correctedImage,defaults} from './capture-image.js';
-import {dashboardData} from './dashboard.js';
+import {recentCaptures} from './dashboard.js';
 import {contextSuggestions,contextTimeline,entityKinds,mergeEntities,reconciliationSuggestions,reconcileIncoming,reviewContext,undoContext} from './context-engine.js';
 import {addDays,clean,day,dueLabel,inr,paise,uid,useWorkspaceTimeZone,validVpa,workspaceClock} from './domain.js';
 import {mountGraph} from './graph.js';
@@ -29,6 +29,8 @@ const routes={
 const navLabels={capture:'Capture',tasks:'Responsibilities',study:'Coursework',vault:'LifeVault'};
 let state,graph,view='home',account={},health={},filters={status:'open'},selectedNode='root',graphOffset=0,graphMode='3d',graphQuery='';
 const collectionPages=new Map();
+const graphs=new WeakMap();
+const screenshots=new WeakSet();
 const pageSize=30;
 let lastActivityRequest=0;
 let saveQueue=Promise.resolve(),disposeGraph,disposeModal,modalOpener,captureSession,pollTimer,sessionGeneration=0,activeSpeech;
@@ -100,13 +102,15 @@ async function change(update,message){
 }
 
 function accountPage(register=false){
+ const registrationAllowed=account.registrationAllowed!==false;
+ register=register&&registrationAllowed;
  collectionPages.clear();
  sessionGeneration++;
  close();disposeGraph?.();disposeGraph=undefined;state=undefined;graph=undefined;
  clearInterval(pollTimer);pollTimer=undefined;
  root.innerHTML=`<main class="loading-view">${card(register?'Create a LifeOS account':'Sign in to LifeOS',
   `<form id="account-form">${input('Account name','username','','text','required')}${input('Password','password','','password','required')}${submit(register?'Create account':'Sign in')}</form>`+
-  button(register?'Back to sign in':'Create account',register?'login-form':'register-form'))}</main>`;
+  (registrationAllowed?button(register?'Back to sign in':'Create account',register?'login-form':'register-form'):''))}</main>`;
  form('account-form',async values=>{await post('/account/'+(register?'register':'login'),values);await initialize()},root);
 }
 async function initialize(){
@@ -161,15 +165,15 @@ function taskRow(row){
 function collection(records,renderRow,placeholder){
  return records.map(renderRow).join('')||empty(placeholder);
 }
-function pagedCollection(key,records,draw){
+function pagedCollection(key,records,draw,action='collection-page:'){
  const last=Math.max(0,Math.ceil(records.length/pageSize)-1);
  const page=Math.min(collectionPages.get(key)||0,last);
  collectionPages.set(key,page);
  const start=page*pageSize;
  const navigation=last?`<nav class="actions" aria-label="Result pages">
-  ${page>0?button('Previous page','collection-page:-1'):''}
+  ${page>0?button('Previous page',action+'-1'):''}
   <span role="status">${start+1}–${Math.min(start+pageSize,records.length)} of ${records.length}</span>
-  ${page<last?button('Next page','collection-page:1'):''}
+  ${page<last?button('Next page',action+'1'):''}
  </nav>`:'';
  return draw(records.slice(start,start+pageSize))+navigation;
 }
@@ -190,9 +194,9 @@ function content(){
  const rows=()=>responsibilityRows(state,graph);
  switch(view){
  case'home':{
-  const data=dashboardData(state,day());
-  return card('Today',collection(rows().filter(row=>row.open&&row.record.due===day()).slice(0,8),taskRow,'No responsibilities due today.'))+
-   card('Recent captures',collection(data.captures.slice(0,6),captureRow,'Your captures will appear here.'));
+  const today=day();
+  return card('Today',collection(rows().filter(row=>row.open&&row.record.due===today).slice(0,8),taskRow,'No responsibilities due today.'))+
+   card('Recent captures',collection(recentCaptures(state).slice(0,6),captureRow,'Your captures will appear here.'));
  }
  case'capture':return card('Import or capture',button('Start smart capture','capture','primary')+button('Create PDF from images','create-pdf')+button('Voice commands','voice'));
  case'inbox':return card('Awaiting review',pagedCollection('inbox',state.captures.filter(record=>!record.reviewed),
@@ -200,16 +204,20 @@ function content(){
  case'vault':return card('Saved documents',button('Lecture captures','nav:study')+vaultDocuments());
  case'study':return card('Notes and coursework',button('New lecture','new-lecture')+button('New subject','new-subject')+
   collection(lectures(state),item=>button(item.name,'lecture:'+item.id),'No lecture groups.')+
-  collection(rows().filter(row=>['notes','assignment','exam'].includes(row.record.kind)),taskRow,'No coursework responsibilities.'));
+  pagedCollection('study',rows().filter(row=>['notes','assignment','exam'].includes(row.record.kind)),
+   records=>collection(records,taskRow,'No coursework responsibilities.')));
  case'tasks':return `<form id="work-filters" class="panel studio-toolbar">${input('Search','query',filters.query,'search')}<label>Status<select name="status">${['open','all','pending','completed','paused','overdue'].map(value=>`<option${filters.status===value?' selected':''}>${value}</option>`).join('')}</select></label>${submit('Apply filters')}</form>`+
   `<div class="unfinished-list">${card('Responsibilities',button('New responsibility','new-task','primary')+
    pagedCollection('tasks',filterResponsibilities(rows(),filters),records=>collection(records,taskRow,'No responsibilities match.')))}</div>`;
- case'money':return card('Open follow-ups',collection(rows().filter(row=>row.group==='obligations'),taskRow,'No financial follow-ups.'));
- case'payments':return card('Payment drafts',button('Schedule payment','new-payment','primary')+collection(rows().filter(row=>row.group==='payments'),taskRow,'No payment drafts.'));
+ case'money':return card('Open follow-ups',pagedCollection('money',rows().filter(row=>row.group==='obligations'),
+   records=>collection(records,taskRow,'No financial follow-ups.')));
+ case'payments':return card('Payment drafts',button('Schedule payment','new-payment','primary')+pagedCollection('payments',rows().filter(row=>row.group==='payments'),
+   records=>collection(records,taskRow,'No payment drafts.')));
  case'graph':return graphContent();
  case'automations':return card('Capture rules',button('Capture rules','rules')+button('Automation history','automation-history')+
   ruleSuggestions(state).map(({key,repeat})=>button(`Review suggested ${repeat}-day interval`,'rule-suggestion:'+key)).join('')+
-  collection(rows().filter(row=>row.recurring||row.record.automation),taskRow,'No recurring responsibilities.'));
+  pagedCollection('automations',rows().filter(row=>row.recurring||row.record.automation),
+   records=>collection(records,taskRow,'No recurring responsibilities.')));
  case'context':return card('Saved relationships',button('New entity','new-entity')+button('New relationship','new-relationship')+
   button('New life event','new-event')+button('Timeline','context-timeline')+
   button('Review decisions','context-decisions')+button('Merge matching entities','merge-entities')+button('Manage relationships','manage-relationships')+
@@ -222,7 +230,11 @@ function render(){
  if(!state)return;
  disposeGraph?.();disposeGraph=undefined;
  useWorkspaceTimeZone(state.settings.reminderTimeZone||'');
- graph=workspaceGraph(state);
+ graph=graphs.get(state);
+ if(!graph){
+  graph=workspaceGraph(state);
+  graphs.set(state,graph);
+ }
  const hour=new Date().getHours();
  const title=view==='home'?`Good ${hour<12?'morning':hour<18?'afternoon':'evening'}, ${state.settings.displayName||'Friend'}.`:routes[view];
  const nav=Object.keys(routes).map(id=>`<button class="nav${view===id?' active':''}" data-action="nav:${id}" aria-current="${id===view?'page':'false'}">${html(navLabels[id]||routes[id])}</button>`).join('');
@@ -477,9 +489,9 @@ async function saveCapture(apply){
   const pages=session.files.length?[]:session.loadedPages||session.record?.pages||[];
   for(const [index,file] of session.files.entries()){
    const page=session.pages[index];
-   const original=await uploadFile(file,page.data);
+   const original=await uploadFile(file,page.data,screenshots.has(file)?'screenshot':'imported');
    added.push(original);
-   const enhanced=page.enhanced?await uploadFile(page.enhanced):undefined;
+   const enhanced=page.enhanced?await uploadFile(page.enhanced,undefined,'enhanced'):undefined;
    if(enhanced)added.push(enhanced);
    pages.push({original,enhanced,digest:page.digest,edit:page.edit,pending:page.pending,text:page.text,qr:page.qr,pdfPages:page.pdfPages});
   }
@@ -552,7 +564,9 @@ async function captureScreen(){
   const canvas=document.createElement('canvas');
   canvas.width=video.videoWidth;canvas.height=video.videoHeight;
   canvas.getContext('2d').drawImage(video,0,0);
-  await readCaptures([...session.files,await canvasFile(canvas,'Shared screen.jpg')]);
+  const screenshot=await canvasFile(canvas,'Shared screen.jpg');
+  screenshots.add(screenshot);
+  await readCaptures([...session.files,screenshot]);
  }finally{stream.getTracks().forEach(track=>track.stop())}
 }
 function editImage(index){
@@ -646,7 +660,7 @@ function documentRename(record){
  form('rename-form',values=>change(draft=>{draft.captures.find(c=>c.id===record.id).name=values.name.trim()},'Document renamed'));
 }
 async function saveStudio(result){
- const original=await uploadFile(result.file);
+ const original=await uploadFile(result.file,undefined,'generated');
  try{
   const report=await post('/extract',await fileData(result.file));
   await change(draft=>{
@@ -676,13 +690,24 @@ function search(){
  ${input('Deadline from','dueFrom','','date')}${input('Deadline through','dueTo','','date')}</details>
  ${submit('Search')}</form><div id="search-results" role="status"></div>`);
  const formElement=modal.querySelector('#search-form');
- let sequence=0;
+ let debounce, controller, pendingKey;
+ disposeModal=()=>{clearTimeout(debounce);controller?.abort()};
  async function runSearch(values){
-  const current=++sequence;
+  clearTimeout(debounce);
   const request=parseSearchQuery(values.query);
   for(const key of ['type','status','payment','dueFrom','dueTo'])if(values[key])request.filters[key]=values[key];
-  const {results}=await post('/search',request);
-  if(!formElement.isConnected||current!==sequence)return;
+  const key=JSON.stringify(request);
+  if(key===pendingKey)return;
+  controller?.abort();
+  const active=new AbortController();
+  controller=active;
+  pendingKey=key;
+  let results;
+  try{({results}=await api('/search',{method:'POST',body:key,signal:active.signal}))}catch(error){
+   if(active.signal.aborted||!formElement.isConnected)return;
+   throw error;
+  }finally{if(controller===active)pendingKey=undefined}
+  if(!formElement.isConnected||active.signal.aborted)return;
   modal.querySelector('#search-results').innerHTML=collection(results,result=>{
    const [group,id]=result.key.split('/');
    const label=result.title||result.name||id;
@@ -692,9 +717,10 @@ function search(){
   },'No saved records match.');
  }
  form('search-form',runSearch);
- let debounce;
  formElement.addEventListener('input',()=>{
   clearTimeout(debounce);
+  controller?.abort();
+  pendingKey=undefined;
   debounce=setTimeout(()=>{if(formElement.isConnected)runSearch(Object.fromEntries(new FormData(formElement))).catch(error=>notify(error.message,true))},200);
  });
 }
@@ -745,9 +771,13 @@ async function notificationsPage(tab='new',focused=''){
  };
  const tabs=[['new','New'],['upcoming','Upcoming'],['overdue','Overdue'],['snoozed','Snoozed'],['history','History'],['completed','Completed']];
  let items=groups[tab]||groups.new;
- if(focused)items=[...items.filter(item=>item.id===focused),...items.filter(item=>item.id!==focused)];
+ const pageKey='notification:'+tab;
+ if(focused){
+  collectionPages.delete(pageKey);
+  items=[...items.filter(item=>item.id===focused),...items.filter(item=>item.id!==focused)];
+ }
  show('Notification Center',`<nav class="actions" aria-label="Notification views">${tabs.map(([value,label])=>button(`${label} (${groups[value].length})`,'notification-tab:'+value,value===tab?'primary':'secondary')).join('')}${button('Preferences','notification-settings')}</nav>`+
- card(tabs.find(([value])=>value===tab)?.[1]||'Notifications',collection(items,event=>
+ card(tabs.find(([value])=>value===tab)?.[1]||'Notifications',pagedCollection(pageKey,items,records=>collection(records,event=>
   `<article class="unfinished-row rowitem"><div class="rowbody"><h3>${html(event.title)}</h3><p>${html(event.slot)} · ${html(({missed:'Recovered',dismissed:'Dismissed'})[event.state]||event.state)}</p></div>
   ${event.id?button('Dismiss','dismiss:'+event.id):''}${event.source?button('Open original','document:'+event.source):''}
   ${event.source&&find('captures',event.source)?.attachment?.mime==='application/pdf'?
@@ -757,7 +787,7 @@ async function notificationsPage(tab='new',focused=''){
   ${event.group==='tasks'&&['pending','in-progress'].includes(find('tasks',event.recordId)?.status)?button('Complete','notification-complete:'+event.recordId):''}
   ${event.group==='obligations'&&find('obligations',event.recordId)?.status==='pending'?button('Confirm settlement','settle:'+event.recordId):''}
   ${event.group==='payments'?button('Review payment','payment:'+event.recordId):''}</article>`,
-  'No notifications have been delivered.')));
+  'No notifications have been delivered.'),'notification-page:'+tab+':')));
 }
 function snooze(key,fromNotifications=false){
  const [group,id]=key.split('/');
@@ -1261,6 +1291,15 @@ async function route(action){
  case'search':search();break;
  case'notifications':return notificationsPage();
  case'notification-tab':return notificationsPage(id);
+ case'notification-page':{
+  const [tab,step]=parts;
+  const key='notification:'+tab;
+  if(collectionPages.has(key)&&(step==='-1'||step==='1')){
+   collectionPages.set(key,Math.max(0,collectionPages.get(key)+Number(step)));
+   return notificationsPage(tab);
+  }
+  break;
+ }
  case'notification-settings':notificationSettings();break;
  case'browser-alerts':{
   const granted=await requestBrowserPermission();
@@ -1319,10 +1358,28 @@ async function route(action){
  case'lecture-notes':{const task=await persist(draft=>ensureLectureTask(draft,id));render();taskForm(task);break}
  case'export':download(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}),'lifeos-records.json');break;
  case'storage':{
+  const generation=sessionGeneration;
   const usage=await api('/storage');
-  show('Storage usage',collection(usage.attachments,item=>empty(`${item.type} · ${item.count} files · ${item.bytes} bytes`),'No attachments stored.'));
+  if(generation!==sessionGeneration)return;
+  show('Storage usage',
+   empty(usage.documentCount+' saved documents')+
+   empty(usage.databaseBytes.toLocaleString()+' bytes of SQLite workspace storage, including attachments')+
+   empty(usage.attachmentBytes.toLocaleString()+' bytes of saved attachments')+
+   collection(usage.categories,item=>empty(({
+    generated_pdf:'LifeOS-generated PDFs',imported_pdf:'Imported PDFs',legacy_pdf:'Unclassified PDFs',
+    original_image:'Original images',screenshot:'Shared-screen captures',enhanced_image:'Enhanced images',
+    legacy_image:'Unclassified images',protected:'Protected attachments',other:'Other attachments'
+   })[item.type]+' | '+item.count+' files | '+item.bytes.toLocaleString()+' bytes'),'No attachments stored.')+
+   empty(usage.thumbnailBytes.toLocaleString()+' bytes of temporary thumbnails')+
+   empty(usage.extractionCacheEntries+' temporary OCR entries ('+usage.extractionCacheBytes.toLocaleString()+' bytes of serialized results)')+
+   button('Clear temporary processing cache','storage-clear'));
   break;
  }
+ case'storage-clear':
+  show('Clear temporary processing cache',empty('Thumbnails and OCR results will be recreated as needed. Saved documents and records are retained.')+
+   '<form id="storage-clear-form">'+submit('Confirm clearing cache')+'</form>');
+  form('storage-clear-form',async()=>{await post('/storage/clear-processing-cache',{confirmed:true});await route('storage')});
+  break;
  }
 }
 document.addEventListener('click',event=>{

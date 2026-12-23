@@ -1,5 +1,7 @@
 ﻿"""Persistent notification occurrences. Workspace records remain the scheduling source."""
 import json
+from database import begin, postgres
+from collections import OrderedDict
 import re
 import threading
 import uuid
@@ -15,9 +17,9 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS notifications (
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, record_id TEXT NOT NULL,
         schedule TEXT NOT NULL, slot TEXT NOT NULL, title TEXT NOT NULL, source TEXT NOT NULL,
-        reason TEXT NOT NULL, due_at INTEGER NOT NULL, available_at INTEGER NOT NULL,
-        created_at INTEGER NOT NULL, missed INTEGER NOT NULL,
-        shown_at INTEGER, read_at INTEGER, dismissed_at INTEGER, superseded_at INTEGER,
+        reason TEXT NOT NULL, due_at BIGINT NOT NULL, available_at BIGINT NOT NULL,
+        created_at BIGINT NOT NULL, missed INTEGER NOT NULL,
+        shown_at BIGINT, read_at BIGINT, dismissed_at BIGINT, superseded_at BIGINT,
         UNIQUE(kind, record_id, schedule, slot)
     )""",
     """CREATE INDEX IF NOT EXISTS notifications_ready
@@ -27,11 +29,11 @@ SCHEMA = (
     """CREATE INDEX IF NOT EXISTS notifications_occurrence
         ON notifications(kind, record_id, slot, due_at)""",
     """CREATE TABLE IF NOT EXISTS push_subscriptions (
-        endpoint TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL
+        endpoint TEXT PRIMARY KEY, data TEXT NOT NULL, created_at BIGINT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS push_deliveries (
         notification_id TEXT NOT NULL, endpoint TEXT NOT NULL, attempts INTEGER NOT NULL,
-        next_at INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY(notification_id, endpoint)
+        next_at BIGINT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(notification_id, endpoint)
     )""",
 )
 
@@ -129,7 +131,15 @@ class Calendar:
                 self.runtime = None
 
 
-def workspace(db):
+def workspace_payload(db):
+    if postgres(db):
+        row = db.execute("SELECT payload FROM app_state WHERE id=1").fetchone()
+        if not row:
+            return "{}"
+        source = json.loads(row["payload"] if isinstance(row, dict) else row[0])
+        return json.dumps({key: source.get(key) or default for key, default in (
+            ("tasks", []), ("obligations", []), ("payments", []), ("settings", {})
+        )}, separators=(",", ":"))
     row = db.execute("""
         SELECT json_object(
             'tasks', json_extract(payload, '$.tasks'),
@@ -138,7 +148,11 @@ def workspace(db):
             'settings', coalesce(json_extract(payload, '$.settings'), json('{}'))
         ) AS payload FROM app_state WHERE id=1
     """).fetchone()
-    return json.loads(row["payload"] if isinstance(row, dict) else row[0]) if row else {}
+    return (row["payload"] if isinstance(row, dict) else row[0]) if row else "{}"
+
+
+def workspace(db):
+    return json.loads(workspace_payload(db))
 
 
 def describe_event(event, record, now):
@@ -166,6 +180,8 @@ class Notifications:
         self.connect = connect
         self.clock = clock
         self.calendar = Calendar()
+        self._idle_candidates = OrderedDict()
+        self._idle_lock = threading.Lock()
 
     def _records(self, state):
         return {(item["group"], item["id"]): item for item in self.calendar.call("describe", state)
@@ -176,16 +192,34 @@ class Notifications:
         current = timestamp(now)
         with self.connect() as db:
             ensure_tables(db)
-            db.execute("BEGIN IMMEDIATE")
-            state = workspace(db)
+            begin(db, write=True)
+            payload = workspace_payload(db)
+            db_path = db.scope if postgres(db) else db.execute("PRAGMA database_list").fetchone()[2]
+            minute = current // 60
+            with self._idle_lock:
+                cached = self._idle_candidates.get(db_path) if db_path else None
+            if cached == (minute, payload):
+                return
+            state = json.loads(payload)
             settings = state.get("settings", {})
             zone = workspace_zone(settings)
             local = now.astimezone(zone)
             current_day, current_time = local.date().isoformat(), local.strftime("%H:%M")
             ready_at = timestamp(quiet_release(now, settings, zone))
-            db.execute("UPDATE notifications SET available_at=? WHERE available_at>? AND superseded_at IS NULL",
-                       (ready_at, current))
-            for item in self.calendar.call("candidates", state, current_day, current_time):
+            rescheduled = db.execute("UPDATE notifications SET available_at=? WHERE available_at>? AND available_at<>? AND superseded_at IS NULL",
+                       (ready_at, current, ready_at)).rowcount
+            candidates = self.calendar.call("candidates", state, current_day, current_time)
+            if not candidates and not rescheduled and ready_at == current and db_path and len(payload) <= 512_000:
+                # Cache only idle minutes with no quiet-hours release work outstanding.
+                pending = db.execute("SELECT 1 FROM notifications WHERE available_at>? AND superseded_at IS NULL LIMIT 1",
+                                     (current,)).fetchone()
+                if not pending:
+                    with self._idle_lock:
+                        self._idle_candidates[db_path] = (minute, payload)
+                        self._idle_candidates.move_to_end(db_path)
+                        while len(self._idle_candidates) > 8:
+                            self._idle_candidates.popitem(last=False)
+            for item in candidates:
                 due = timestamp(local_instant(item["slot"], item["time"], zone))
                 if due > current:
                     continue
@@ -217,12 +251,12 @@ class Notifications:
         with self.connect() as db:
             ensure_tables(db)
             db.row_factory = dict_row
-            db.execute("BEGIN")
+            begin(db)
             state = workspace(db)
             records = self._records(state)
             local = now.astimezone(workspace_zone(state.get("settings", {})))
             events = db.execute("SELECT * FROM notifications ORDER BY due_at DESC, created_at DESC, id DESC LIMIT 500").fetchall()
-            handled = db.execute("SELECT kind AS 'group', record_id AS id, schedule, MAX(slot) AS slot "
+            handled = db.execute("SELECT kind AS \"group\", record_id AS id, schedule, MAX(slot) AS slot "
                                  "FROM notifications GROUP BY kind, record_id, schedule").fetchall()
             upcoming = self.calendar.call("upcoming", state, local.date().isoformat(), local.strftime("%H:%M"), handled)
             rows = [self._json(event, records.get((event["kind"], event["record_id"])), timestamp(now)) for event in events]
@@ -234,7 +268,7 @@ class Notifications:
         current = timestamp(now)
         with self.connect() as db:
             ensure_tables(db)
-            db.execute("BEGIN IMMEDIATE")
+            begin(db, write=True)
             state = workspace(db)
             settings = state.get("settings", {})
             if quiet_release(now, settings, workspace_zone(settings)) > now:

@@ -4,6 +4,7 @@ import ctypes
 import io
 import json
 import sqlite3
+from datetime import UTC, datetime
 from contextlib import closing
 from pathlib import Path
 from statistics import median
@@ -23,6 +24,18 @@ def measure(operation, runs=3):
         operation()
         samples.append((perf_counter() - start) * 1000)
     return round(median(samples), 2)
+
+
+def distribution(operation, runs=25):
+    for _ in range(5):
+        operation()
+    samples = []
+    for _ in range(runs):
+        start = perf_counter()
+        operation()
+        samples.append((perf_counter() - start) * 1000)
+    samples.sort()
+    return {"median": round(median(samples), 2), "p95": round(samples[23], 2)}
 
 
 def working_set():
@@ -88,6 +101,7 @@ def check(url):
             "pdf_extract_ms": measure(lambda: post("/api/extract", pdf_data)),
             "original_image_bytes": len(base64.b64decode(image_data["data"])),
             "thumbnail_response_bytes": len(preview.body()),
+            "repeat_thumbnail_ms": measure(lambda: request.get(url + "/api/files/" + attachment["id"] + "?thumbnail=true").body()),
         }), flush=True)
 
         for count in (10, 100, 500, 1000):
@@ -95,7 +109,7 @@ def check(url):
                          "created": "2027-01-01", "attachment": attachment} for i in range(count)]
             tasks = [{"id": f"task-{i}", "title": f"Benchmark reminder {i}", "status": "pending",
                       "enabled": True, "due": "2030-01-01", "dueTime": "09:00",
-                      "source": captures[i % count]["id"]} for i in range(2 * count)]
+                      "source": captures[i % count]["id"]} for i in range(count)]
             put("/api/state", dict(captures=captures, tasks=tasks, transactions=[], obligations=[],
                                   payments=[], events=[], contacts=[], settings={"reminderTimeZone": "UTC"}))
 
@@ -129,10 +143,40 @@ def check(url):
                 database = security.workspace_file(workspace, DB)
                 with closing(sqlite3.connect(database)) as db:
                     query_ms = measure(lambda: db.execute("SELECT payload FROM app_state WHERE id=1").fetchone(), 10)
-                scheduler_ms = measure(notifications.tick)
+                original_clock = notifications.clock
+                notifications.clock = lambda: datetime(2029, 12, 31, 9, tzinfo=UTC)
+                try:
+                    scheduler_ms = distribution(notifications.tick)
+                    notifications.clock = lambda: datetime(2030, 1, 1, 9, tzinfo=UTC)
+                    def due_scheduler():
+                        with closing(sqlite3.connect(database)) as db, db:
+                            db.execute("DELETE FROM notifications")
+                        notifications.tick()
+                    due_scheduler_ms = distribution(due_scheduler)
+                finally:
+                    notifications.clock = original_clock
+            finally:
+                current_workspace.reset(marker)
+            from server import state as state_response
+            from starlette.requests import Request
+            snapshot = request.get(url + "/api/state")
+            validator = snapshot.headers.get("etag", '"no-validator"')
+            condition = {"If-None-Match": validator}
+            conditional = request.get(url + "/api/state", headers=condition)
+            marker = current_workspace.set(workspace)
+            try:
+                # This request includes SQLite read, redaction and JSON encoding.
+                response_build = distribution(lambda: state_response(Request({"type": "http", "headers": []}))
+                                              if "etag" in snapshot.headers else state_response())
             finally:
                 current_workspace.reset(marker)
             print(json.dumps({
+                "state_bytes": len(snapshot.body()),
+                "conditional_bytes": len(conditional.body()),
+                "conditional_status": conditional.status,
+                "conditional_ms": distribution(lambda: request.get(url + "/api/state", headers=condition)),
+                "response_build_ms": response_build,
+                "due_scheduler_with_reset_ms": due_scheduler_ms,
                 "documents": count, "reminders": len(tasks), "dashboard_ms": dashboard_ms,
                 "inbox_ms": inbox_ms, "inbox_dom_nodes": inbox_nodes, "scroll_12_frames_ms": scroll_ms,
                 "graph_ms": graph_ms, "graph_dom_nodes": graph_nodes,

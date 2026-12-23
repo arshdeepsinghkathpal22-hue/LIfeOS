@@ -1,7 +1,9 @@
 ﻿"""Account-scoped search index of stored OCR and existing workspace records."""
 import json
 import re
+import unicodedata
 from datetime import date
+from database import postgres
 from privacy_vault import redact_text
 
 GROUPS = ("captures","tasks","obligations","payments","events","transactions","contacts","entities")
@@ -127,12 +129,36 @@ def documents(state):
                    sorted(set(payments)),title,content[:100000],rationale,parties)
 
 
+def fold_latin_accents(value):
+    letters = []
+    latin = False
+    for char in unicodedata.normalize("NFD", value):
+        if not unicodedata.combining(char):
+            latin = unicodedata.name(char, "").startswith("LATIN ")
+        if not latin or not unicodedata.combining(char):
+            letters.append(char)
+    return unicodedata.normalize("NFC", "".join(letters))
+
+
 def ensure_index(db):
     db.execute("""CREATE TABLE IF NOT EXISTS search_records(
         id TEXT PRIMARY KEY, kind TEXT, doc_type TEXT, purpose TEXT, captured TEXT, deadlines TEXT, statuses TEXT, payments TEXT,
         fingerprint TEXT NOT NULL)""")
-    db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS search_ocr USING fts5(id UNINDEXED,title,body,tags,parties,
-        tokenize='unicode61 remove_diacritics 2')""")
+    if postgres(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS search_ocr (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, tags TEXT NOT NULL, parties TEXT NOT NULL,
+            lexical TEXT NOT NULL,
+            document tsvector GENERATED ALWAYS AS (
+                setweight(to_tsvector('simple', title), 'A') ||
+                setweight(to_tsvector('simple', body), 'B') ||
+                setweight(to_tsvector('simple', tags), 'C') ||
+                setweight(to_tsvector('simple', parties), 'B') ||
+                setweight(to_tsvector('simple', lexical), 'C')
+            ) STORED)""")
+        db.execute("CREATE INDEX IF NOT EXISTS search_ocr_document ON search_ocr USING GIN(document)")
+    else:
+        db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS search_ocr USING fts5(id UNINDEXED,title,body,tags,parties,
+            tokenize='unicode61 remove_diacritics 2')""")
     db.execute("CREATE TABLE IF NOT EXISTS search_revision (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)")
 
 
@@ -149,8 +175,16 @@ def sync_index(db,state,revision):
         if existing.pop(key,None)==fingerprint:
             continue
         db.execute("DELETE FROM search_ocr WHERE id=?",(key,))
-        db.execute("INSERT INTO search_ocr VALUES(?,?,?,?,?)",(key,title,body,tags,parties))
-        db.execute("INSERT OR REPLACE INTO search_records VALUES(?,?,?,?,?,?,?,?,?)",
+        searchable = tuple(value.replace("\x00", "") for value in (title, body, tags, parties))
+        if postgres(db):
+            db.execute("INSERT INTO search_ocr(id,title,body,tags,parties,lexical) VALUES(?,?,?,?,?,?)",
+                       (key, *searchable, fold_latin_accents(" ".join(searchable))))
+        else:
+            db.execute("INSERT INTO search_ocr(id,title,body,tags,parties) VALUES(?,?,?,?,?)", (key, *searchable))
+        db.execute("""INSERT INTO search_records VALUES(?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, doc_type=excluded.doc_type,
+                   purpose=excluded.purpose, captured=excluded.captured, deadlines=excluded.deadlines,
+                   statuses=excluded.statuses, payments=excluded.payments, fingerprint=excluded.fingerprint""",
                    (key,group,kind,purpose_key,captured,json.dumps(deadlines),json.dumps(states),json.dumps(payments),fingerprint))
     for key in existing:
         db.execute("DELETE FROM search_records WHERE id=?",(key,))
@@ -171,11 +205,19 @@ def search(db,query,filters):
     full=bool(terms)
     params=[]
     clauses=[]
+    use_postgres = postgres(db)
+    pg_query = " & ".join(fold_latin_accents(term) + (":*" if not term.isdigit() else "") for term in terms)
     if full:
-        clauses.append("search_ocr MATCH ?")
-        params.append(" AND ".join('"'+term+'"' + ("*" if not term.isdigit() else "") for term in terms))
+        if use_postgres:
+            clauses.append("search_ocr.document @@ q.query")
+        else:
+            clauses.append("search_ocr MATCH ?")
+            params.append(" AND ".join('"'+term+'"' + ("*" if not term.isdigit() else "") for term in terms))
     elif query and not filters:
         return []
+    def values(column):
+        return f"jsonb_array_elements_text(r.{column}::jsonb)" if use_postgres else f"json_each(r.{column})"
+
     for key,column in (("group","kind"),("type","doc_type"),("purpose","purpose")):
         if filters.get(key):
             clauses.append("r."+column+"=?")
@@ -186,23 +228,31 @@ def search(db,query,filters):
             params.append(filters[key])
     due=[(key,op) for key,op in (("dueFrom",">="),("dueTo","<=")) if day(filters.get(key))]
     if due:
-        clauses.append("EXISTS(SELECT 1 FROM json_each(r.deadlines) AS due WHERE "+" AND ".join("due.value"+op+"?" for key,op in due)+")")
+        clauses.append("EXISTS(SELECT 1 FROM "+values("deadlines")+" AS due"+("(value)" if use_postgres else "")+" WHERE "+" AND ".join("due.value"+op+"?" for key,op in due)+")")
         params.extend(filters[key] for key,op in due)
     if filters.get("status"):
         selected=filters["status"]
         names={"open":["pending","in-progress","scheduled","unverified"],"completed":["completed","resolved"]}.get(selected,[selected])
-        clauses.append("EXISTS(SELECT 1 FROM json_each(r.statuses) AS status WHERE status.value IN ("+",".join("?" for _ in names)+"))")
+        clauses.append("EXISTS(SELECT 1 FROM "+values("statuses")+" AS status"+("(value)" if use_postgres else "")+" WHERE status.value IN ("+",".join("?" for _ in names)+"))")
         params.extend(names)
     if filters.get("payment"):
-        clauses.append("EXISTS(SELECT 1 FROM json_each(r.payments) AS payment WHERE payment.value=?)")
+        clauses.append("EXISTS(SELECT 1 FROM "+values("payments")+" AS payment"+("(value)" if use_postgres else "")+" WHERE payment.value=?)")
         params.append(filters["payment"])
     if filters.get("person"):
-        clauses.append("instr(lower(search_ocr.parties),lower(?))>0")
+        clauses.append(("strpos" if use_postgres else "instr")+"(lower(search_ocr.parties),lower(?))>0")
         params.append(filters["person"])
     order="bm25(search_ocr,0,7,3,2,3), r.captured DESC" if full else "r.captured DESC, search_ocr.title COLLATE NOCASE"
     body="snippet(search_ocr,-1,char(2),char(3),' … ',20)" if full else "substr(search_ocr.body,1,160)"
+    join = ""
+    if use_postgres:
+        order = "ts_rank(search_ocr.document,q.query) DESC, r.captured DESC" if full else "r.captured DESC,lower(search_ocr.title)"
+        if full:
+            # Use the same highlight delimiters expected by the frontend.
+            body = "ts_headline('simple',concat_ws(' ',search_ocr.title,search_ocr.body,search_ocr.tags,search_ocr.parties),q.query,?)"
+            join = " CROSS JOIN (SELECT to_tsquery('simple', ?) AS query) AS q"
+            params[:0] = ["StartSel=\x02,StopSel=\x03,MaxWords=24,MinWords=10,MaxFragments=1", pg_query]
     sql=("SELECT r.id,r.kind,r.doc_type,r.purpose,r.captured,r.deadlines,r.statuses,r.payments,"
-         "search_ocr.title,"+body+" FROM search_ocr JOIN search_records AS r ON r.id=search_ocr.id"+
+         "search_ocr.title,"+body+" FROM search_ocr JOIN search_records AS r ON r.id=search_ocr.id"+join+
          (" WHERE "+" AND ".join(clauses) if clauses else "")+" ORDER BY "+order+" LIMIT 80")
     return [{"key":key,"group":group,"type":kind,"purpose":category,"captured":captured,"deadlines":json.loads(deadlines),
              "statuses":json.loads(statuses),"payments":json.loads(payments),"title":title,"snippet":snippet}

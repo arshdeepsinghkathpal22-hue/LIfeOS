@@ -1,10 +1,14 @@
-let revision,workspace;
+let revision,workspace,stateSnapshot;
 const uploadIds=new WeakMap();
 let requireAccount;
 export function onAccountRequired(callback){requireAccount=callback}
 async function request(path,options={}){
+ const stateRead=path==='/state'&&!options.method;
+ const cached=stateRead?stateSnapshot:undefined;
+ if(!stateRead&&options.method&&options.method!=='GET')stateSnapshot=undefined;
  const headers={'Content-Type':'application/json',...(options.headers||{})};
  if(workspace&&!['/account','/account/register','/account/login','/health'].includes(path))headers['X-LifeGraph-Workspace']=workspace;
+ if(cached?.etag)headers["If-None-Match"]=cached.etag;
  let r;
  try{r=await fetch('/api'+path,{...options,headers})}
  catch(error){
@@ -12,6 +16,7 @@ async function request(path,options={}){
   const interrupted=Error('Connection to LifeOS was interrupted. Check the server and try again.');
   interrupted.status=0;throw interrupted;
  }
+ if(r.status===304&&cached)return new Response(cached.body);
  if(!r.ok){
   let message='Request failed';try{message=(await r.json()).detail||message}catch{}
   if(r.status===401&&!path.startsWith('/account'))requireAccount?.();
@@ -20,6 +25,12 @@ async function request(path,options={}){
  if(path.split('?')[0]==='/state'){
   revision=r.headers?.get('X-Workspace-Revision')??undefined;
   workspace=r.headers?.get('X-LifeGraph-Workspace')??workspace;
+  const etag=r.headers?.get('ETag');
+  if(stateRead&&etag){
+   const body=await r.text();
+   stateSnapshot={etag,body};
+   return new Response(body);
+  }
  }
  return r;
 }
@@ -28,10 +39,10 @@ export async function apiBlob(path,options){return (await request(path,options))
 export const putState=(state,clearAttachments=false)=>api(clearAttachments?'/state?clear_attachments=true':'/state',{
  method:'PUT',body:JSON.stringify(state),headers:revision===undefined?{}:{'X-Workspace-Revision':revision}
 });
-export async function uploadFile(file,encoded){
+export async function uploadFile(file,encoded,origin="imported"){
  if(!uploadIds.has(file))uploadIds.set(file,crypto.randomUUID().replaceAll('-',''));
  const uploadId=uploadIds.get(file);
- const options={method:'POST',body:JSON.stringify({...encoded??await fileData(file),uploadId})};
+ const options={method:'POST',body:JSON.stringify({...encoded??await fileData(file),uploadId,origin})};
  try{return await api('/files',options)}
  catch(error){
   if(error.status!==0)throw error;

@@ -1,5 +1,6 @@
 import base64, io, os, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 from PIL import Image, ImageDraw, ImageFont
 from fastapi.testclient import TestClient
 os.environ["LIFEGRAPH_DATA"]=tempfile.mkdtemp(prefix="lifegraph-tests-")
@@ -28,6 +29,42 @@ class API(unittest.TestCase):
         s["tasks"]=[{"id":"1","title":"notes"}]
         self.assertEqual(self.client.put("/api/state",json=s).status_code,200)
         self.assertEqual(self.client.get("/api/state").json(),s)
+    def test_state_validator_avoids_body_and_invalidates_after_write(self):
+        snapshot = self.client.get("/api/state")
+        condition = {"If-None-Match": snapshot.headers["etag"]}
+        cached = self.client.get("/api/state", headers=condition)
+        self.assertEqual((cached.status_code, cached.content), (304, b""))
+        state = {key: [] for key in ("tasks", "captures", "transactions", "obligations", "payments", "events", "contacts")}
+        state["tasks"] = [{"id": "etag-fixture", "title": "Synthetic"}]
+        self.assertEqual(self.client.put("/api/state", json=state).status_code, 200)
+        updated = self.client.get("/api/state", headers=condition)
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json(), state)
+        self.assertNotEqual(updated.headers["etag"], condition["If-None-Match"])
+
+    def test_storage_classifies_new_origins_without_guessing_legacy(self):
+        import pymupdf
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            content = pdf.tobytes()
+        saved = []
+        try:
+            for origin in (None, "generated", "imported"):
+                data = upload(content, "synthetic.pdf")
+                if origin:
+                    data["origin"] = origin
+                response = self.client.post("/api/files", json=data)
+                self.assertEqual(response.status_code, 200)
+                saved.append(response.json()["id"])
+            categories = {item["type"]: item for item in self.client.get("/api/storage").json()["categories"]}
+            for kind in ("legacy_pdf", "generated_pdf", "imported_pdf"):
+                self.assertGreaterEqual(categories[kind]["bytes"], len(content))
+            for file_id in saved:
+                self.assertEqual(self.client.get("/api/files/" + file_id).content, content)
+        finally:
+            for file_id in saved:
+                self.client.delete("/api/files/" + file_id)
+
     def test_unfinished_business_reminders_persist_independently(self):
         workspace = {name: [] for name in ("tasks", "captures", "transactions", "obligations", "payments", "events", "contacts")}
         workspace["tasks"] = [{"id": "loaned-book", "status": "in-progress", "due": "2026-12-25",
@@ -193,6 +230,21 @@ class API(unittest.TestCase):
         self.assertEqual(self.client.post("/api/extract",json=f).json()["text"],text.decode())
         result=self.client.post("/api/files",json=f).json()
         self.assertEqual(self.client.get("/api/files/"+result["id"]).content,text)
+        summary = self.client.get("/api/storage").json()
+        self.assertGreaterEqual(summary["attachmentBytes"], len(text))
+        self.assertGreaterEqual(summary["databaseBytes"], summary["attachmentBytes"])
+        with mock.patch("server.extraction_result", return_value={"text": "Synthetic cached OCR"}) as worker:
+            image = image_payload()
+            self.assertEqual(self.client.post("/api/extract", json=image).status_code, 200)
+            self.assertGreater(self.client.get("/api/storage").json()["extractionCacheEntries"], 0)
+            self.assertEqual(self.client.post("/api/storage/clear-processing-cache", json={}).status_code, 400)
+            self.assertEqual(self.client.post("/api/storage/clear-processing-cache", json={"confirmed": True}).status_code, 200)
+            cleared = self.client.get("/api/storage").json()
+            self.assertEqual(cleared["extractionCacheEntries"], 0)
+            self.assertEqual(cleared["thumbnailBytes"], 0)
+            self.assertEqual(self.client.post("/api/extract", json=image).status_code, 200)
+            self.assertEqual(worker.call_count, 2)
+        self.assertEqual(self.client.get("/api/files/"+result["id"]).content,text)
         self.assertEqual(self.client.delete("/api/files/"+result["id"]).status_code,200)
         self.assertEqual(self.client.get("/api/files/"+result["id"]).status_code,404)
 
@@ -206,6 +258,9 @@ class API(unittest.TestCase):
         self.assertIn("no-store", preview.headers["cache-control"])
         with Image.open(io.BytesIO(preview.content)) as image:
             self.assertLessEqual(max(image.size), 128)
+        with mock.patch("server.Image.open", side_effect=AssertionError("Thumbnail was regenerated")):
+            self.assertEqual(self.client.get(url + "?thumbnail=true").content, preview.content)
+        self.assertGreaterEqual(self.client.get("/api/storage").json()["thumbnailBytes"], len(preview.content))
         self.assertEqual(self.client.get(url).content, base64.b64decode(data["data"]))
 
     def test_extraction_cache_is_scoped_invalidated_and_retries_warnings(self):

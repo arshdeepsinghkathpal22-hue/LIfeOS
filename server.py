@@ -1,8 +1,12 @@
-"""Local-only LifeOS prototype. Data stays in data/lifegraph.sqlite3."""
+"""LifeOS local and single-volume web runtime."""
 import asyncio, base64, io, json, logging, os, re, shutil, sqlite3, uuid
+from database import (DatabaseUnavailable, begin, postgres, postgres_connection,
+                      postgres_scope, postgres_lease, workspace_schema)
 from collections import OrderedDict
 from hashlib import sha256
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from tempfile import TemporaryFile
+from deployment import Deployment, configure_logging, scheduler_lease
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from time import monotonic
@@ -15,14 +19,17 @@ from reminder_scheduler import Notifications, ensure_tables, validate_offsets, v
 from notification_push import WebPush
 from lifegraph_security import AccessError, Security, SESSION_COOKIE, SESSION_SECONDS, current_session, current_workspace
 import privacy_vault as vault
+from workspace_store import ensure_workspace_schema
 from search_index import ensure_index, search as search_saved, sync_index, wipe_index
 
+deployment = Deployment()
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LIFEGRAPH_DATA", ROOT / "data"))
 DATA.mkdir(parents=True, exist_ok=True)
 DB = DATA / "lifegraph.sqlite3"
-security = Security(DATA, required=os.environ.get("LIFEGRAPH_REQUIRE_ACCOUNT") == "1")
-MAX_FILE = 10 * 1024 * 1024
+security = Security(DATA, required=deployment.production or os.environ.get("LIFEGRAPH_REQUIRE_ACCOUNT") == "1",
+                    database_url=deployment.database_url)
+MAX_FILE = deployment.upload_mib * 1024 * 1024
 MAX_PDF_FILES = 10
 Image.MAX_IMAGE_PIXELS = 30_000_000
 log = logging.getLogger("lifegraph.notifications")
@@ -37,7 +44,7 @@ def across_workspaces(operation):
             operation()
             count+=1
         except Exception:
-            log.exception("A local notification workspace failed")
+            log.error("event=workspace_notification_failure")
         finally:
             current_workspace.reset(marker)
     return not workspaces or count>0
@@ -52,48 +59,79 @@ async def lifespan(application):
             try:
                 if scheduler:
                     prune_extractions()
-                available=await asyncio.to_thread(across_workspaces, operation)
+                def run_pass():
+                    if deployment.database_url:
+                        worker = "scheduler" if scheduler else "push"
+                        with postgres_lease(deployment.database_url, worker) as acquired:
+                            return not acquired or across_workspaces(operation)
+                    return across_workspaces(operation)
+                available=await asyncio.to_thread(run_pass)
                 if scheduler:
                     application.state.scheduler_running = available
             except Exception:
                 if scheduler:
                     application.state.scheduler_running = False
-                log.exception("Local notification worker failed")
+                log.error("event=notification_worker_failure")
             try:
                 await asyncio.wait_for(stopped.wait(), timeout=15)
             except TimeoutError:
                 pass
 
-    workers = [asyncio.create_task(periodic(notifications.tick, scheduler=True))]
-    if push.public_key:
-        workers.append(asyncio.create_task(periodic(push.pump)))
-    try:
-        yield
-    finally:
-        stopped.set()
-        await asyncio.gather(*workers)
-        await asyncio.to_thread(notifications.calendar.close)
+    configure_logging(deployment.log_level)
+    if deployment.database_url:
+        # Fail startup on a rejected connection or missing schema permissions.
+        with security.db(), conn():
+            pass
+    lease = deployment.production and deployment.scheduler and not deployment.database_url
+    with scheduler_lease(DATA) if lease else nullcontext(deployment.scheduler) as leader:
+        workers = []
+        application.state.scheduler_running = False
+        if leader:
+            workers.append(asyncio.create_task(periodic(notifications.tick, scheduler=True)))
+            if push.public_key:
+                workers.append(asyncio.create_task(periodic(push.pump)))
+        log.info("event=startup scheduler_owner=%s production=%s", leader, deployment.production)
+        try:
+            yield
+        finally:
+            stopped.set()
+            await asyncio.gather(*workers)
+            await asyncio.to_thread(notifications.calendar.close)
+            log.info("event=shutdown")
 
 
 app = FastAPI(title="LifeOS local API", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 @contextmanager
 def conn():
-    db = sqlite3.connect(security.workspace_file(current_workspace.get(), DB))
+    workspace = current_workspace.get()
+    if deployment.database_url:
+        with postgres_connection(deployment.database_url) as raw, postgres_scope(raw, workspace_schema(workspace)) as db:
+            ensure_workspace_schema(db)
+            yield db
+        return
+    db = sqlite3.connect(security.workspace_file(workspace, DB))
     try:
         with db:
             db.execute("PRAGMA secure_delete=ON")
-            db.execute("CREATE TABLE IF NOT EXISTS app_state (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, payload BLOB NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS workspace_revision (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)")
-            vault.ensure_vault(db)
+            ensure_workspace_schema(db)
             yield db
     finally:
         db.close()
 
+def request_limit(path):
+    return (140 if path in ("/api/pdf", "/api/pdf-studio/export") else 16) * 1024 * 1024
+
+
 async def json_object(request):
+    limit = request_limit(request.url.path)
+    raw = bytearray()
     try:
-        data = await request.json()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > limit:
+                raise HTTPException(413, "Request is too large")
+            raw.extend(chunk)
+        data = json.loads(raw)
         if isinstance(data, dict):
             return data
     except (ValueError, UnicodeError):
@@ -124,10 +162,18 @@ push = WebPush(notifications)
 @app.middleware("http")
 async def local_security(request: Request, call_next):
     host = request.headers.get("host", "")
-    if not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\]|testserver)(?::[0-9]{1,5})?", host):
-        return JSONResponse({"detail":"Localhost only"}, status_code=403)
+    if deployment.production:
+        allowed = host.lower() in deployment.hosts
+        expected_origin = "https://" + host.lower()
+        valid_origin = expected_origin in deployment.origins
+    else:
+        allowed = re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\]|testserver)(?::[0-9]{1,5})?", host)
+        expected_origin = request.url.scheme + "://" + host
+        valid_origin = True
+    if not allowed:
+        return JSONResponse({"detail":"Host is not allowed"}, status_code=403)
     origin = request.headers.get("origin")
-    if origin and origin != request.url.scheme + "://" + host:
+    if origin and (origin != expected_origin or not valid_origin):
         return JSONResponse({"detail":"Cross-origin requests are not allowed"}, status_code=403)
     if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get("sec-fetch-site") in ("cross-site", "same-site"):
         return JSONResponse({"detail":"Use the LifeOS origin for this operation"}, status_code=403)
@@ -135,17 +181,21 @@ async def local_security(request: Request, call_next):
     if size:
         if not size.isascii() or not size.isdecimal() or len(size) > 12:
             return JSONResponse({"detail":"Invalid Content-Length"}, status_code=400)
-        limit = 140 if request.url.path in ("/api/pdf", "/api/pdf-studio/export") else 16
-        if int(size) > limit * 1024 * 1024:
+        if int(size) > request_limit(request.url.path):
             return JSONResponse({"detail":"Request is too large"}, status_code=413)
     path = request.url.path
     user = None
-    protected_api = path.startswith("/api/") and path not in ("/api/health", "/api/account", "/api/account/register", "/api/account/login")
-    if protected_api or path == "/api/account":
-        passive=path in ("/api/account","/api/notifications","/api/notifications/claim","/api/notifications/push/status")
-        user = await asyncio.to_thread(security.session, request.cookies.get(SESSION_COOKIE), not passive)
-    if protected_api and not user and await asyncio.to_thread(security.enabled):
-        return JSONResponse({"detail":"Sign in to access your workspace."}, status_code=401, headers={"Cache-Control":"no-store"})
+    protected_api = path.startswith("/api/") and path not in ("/api/health", "/api/ready", "/api/account", "/api/account/register", "/api/account/login")
+    if deployment.production and path == "/api/account/register" and request.method == "POST":
+        return JSONResponse({"detail":"Account registration is managed by the operator"}, status_code=403)
+    try:
+        if protected_api or path == "/api/account":
+            passive=path in ("/api/account","/api/notifications","/api/notifications/claim","/api/notifications/push/status")
+            user = await asyncio.to_thread(security.session, request.cookies.get(SESSION_COOKIE), not passive)
+        if protected_api and not user and await asyncio.to_thread(security.enabled):
+            return JSONResponse({"detail":"Sign in to access your workspace."}, status_code=401, headers={"Cache-Control":"no-store"})
+    except (DatabaseUnavailable, sqlite3.Error) as error:
+        return await storage_error(request, error)
     scope = user.user_id if user else "local"
     bound_scope = request.headers.get("x-lifegraph-workspace")
     if protected_api and bound_scope is not None and bound_scope != scope:
@@ -159,6 +209,8 @@ async def local_security(request: Request, call_next):
         current_session.reset(session_marker)
         current_workspace.reset(workspace_marker)
     response.headers["X-Content-Type-Options"] = "nosniff"
+    if deployment.production:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     response.headers["Referrer-Policy"] = "no-referrer"
     frame = "'self'" if path.startswith("/api/files/") else "'none'"
     response.headers["Content-Security-Policy"] = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -169,6 +221,13 @@ async def local_security(request: Request, call_next):
     return response
 
 
+@app.exception_handler(DatabaseUnavailable)
+@app.exception_handler(sqlite3.Error)
+async def storage_error(request, error):
+    log.error("event=database_request_failure")
+    return JSONResponse({"detail": "The workspace database is unavailable"}, status_code=503)
+
+
 @app.exception_handler(AccessError)
 async def access_error(request, error):
     return JSONResponse({"detail": str(error)}, status_code=error.status)
@@ -177,7 +236,7 @@ async def access_error(request, error):
 def signed_in(request, token):
     result = JSONResponse({"ok": True})
     result.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, httponly=True,
-                      samesite="strict", secure=request.url.scheme == "https", path="/")
+                      samesite="strict", secure=deployment.production or request.url.scheme == "https", path="/")
     return result
 
 
@@ -186,6 +245,7 @@ async def account_status():
     user = current_session.get()
     return {"required": await asyncio.to_thread(security.enabled), "username":user.username if user else None,
             "verifiedUntil": user.verified_until if user else 0, "vaultConfigured": vault.configured(),
+            "registrationAllowed": not deployment.production,
             "idleMinutes":await asyncio.to_thread(security.idle_minutes,user)}
 
 
@@ -207,7 +267,7 @@ async def login_account(request: Request):
 async def logout_account():
     await asyncio.to_thread(security.revoke, current_session.get())
     result = JSONResponse({"ok": True})
-    result.delete_cookie(SESSION_COOKIE)
+    result.delete_cookie(SESSION_COOKIE, secure=deployment.production, httponly=True, samesite="strict")
     return result
 
 
@@ -254,7 +314,7 @@ async def prepare_payment_handoff(payment_id: str, request: Request):
     if reviewed.get("confirmed") is not True or type(reviewed.get("amount")) is not int or any(field not in reviewed for field in fields):
         raise HTTPException(400, "Confirm the reviewed recipient and amount.")
     with conn() as db:
-        db.execute("BEGIN IMMEDIATE")
+        begin(db, write=True)
         stored = db.execute("SELECT payload FROM app_state WHERE id=1").fetchone()
         state = json.loads(stored[0]) if stored else {}
         draft = next((item for item in state.get("payments", []) if item.get("id") == payment_id), None)
@@ -292,7 +352,7 @@ async def delete_account(request: Request):
     await asyncio.to_thread(security.verify, user, body.get("password"), request.client.host)
     with conn() as db:
         ensure_tables(db)
-        db.execute("BEGIN IMMEDIATE")
+        begin(db, write=True)
         clear_workspace(db)
     invalidate_extractions()
     await asyncio.to_thread(security.delete, user)
@@ -315,7 +375,7 @@ def change_protected_capture(capture_id: str, operation: str):
     if operation not in ("protect","unprotect"):
         raise HTTPException(404,"Unknown vault operation")
     with conn() as db:
-        db.execute("BEGIN IMMEDIATE")
+        begin(db, write=True)
         stored = db.execute("SELECT payload FROM app_state WHERE id=1").fetchone()
         state = json.loads(stored[0]) if stored else {"captures":[]}
         capture = next((item for item in state["captures"] if item.get("id")==capture_id), None)
@@ -339,7 +399,7 @@ def change_protected_capture(capture_id: str, operation: str):
 def delete_capture_and_actions(capture_id: str, cascade: bool = False):
     with conn() as db:
         ensure_tables(db)
-        db.execute("BEGIN IMMEDIATE")
+        begin(db, write=True)
         stored = db.execute("SELECT payload FROM app_state WHERE id=1").fetchone()
         data = json.loads(stored[0]) if stored else {"captures":[]}
         capture = next((item for item in data["captures"] if item.get("id")==capture_id), None)
@@ -386,12 +446,12 @@ def delete_capture_and_actions(capture_id: str, cascade: bool = False):
 def workspace_search(query, filters):
     with conn() as db:
         ensure_index(db)
-        db.execute("BEGIN")
+        begin(db)
         indexed=db.execute("SELECT revision FROM search_revision WHERE id=1").fetchone()
         if indexed and indexed[0]==workspace_revision(db):
             return search_saved(db,query,filters)
     with conn() as db:
-        db.execute("BEGIN IMMEDIATE")
+        begin(db, write=True)
         raw = db.execute("SELECT payload FROM app_state WHERE id=1").fetchone()
         state = json.loads(raw[0]) if raw else {}
         sync_index(db,state,workspace_revision(db))
@@ -414,7 +474,7 @@ def get_file(item):
         name = Path(str(item.get("name","capture"))).name[:120]
     except Exception:
         raise HTTPException(400,"Invalid file")
-    if not raw or len(raw)>MAX_FILE: raise HTTPException(413,"Maximum file size is 10 MB")
+    if not raw or len(raw)>MAX_FILE: raise HTTPException(413, f"Maximum file size is {deployment.upload_mib} MB")
     if raw.startswith(b"%PDF-"):
         import pymupdf
         try:
@@ -500,11 +560,37 @@ def qr_decode(raw):
         return code or ""
     except Exception: return ""
 
+@app.get("/api/ready")
+def ready():
+    database = storage = False
+    try:
+        with security.db() as db:
+            db.execute("SELECT 1").fetchone()
+        with conn() as db:
+            db.execute("SELECT 1").fetchone()
+        database = True
+        with TemporaryFile(dir=DATA):
+            storage = True
+    except (OSError, sqlite3.Error, DatabaseUnavailable):
+        log.error("event=readiness_storage_or_database_failure")
+    try:
+        from recognition_ocr import requested_languages
+        binary = shutil.which("tesseract")
+        requested, available = requested_languages(binary) if binary else ([], [])
+        ocr = bool(requested) and set(requested) <= set(available)
+    except (OSError, ValueError):
+        ocr = False
+    scheduler = getattr(app.state, "scheduler_running", False)
+    ok = database and storage and (ocr or not deployment.require_ocr) and (scheduler or not deployment.scheduler)
+    return JSONResponse({"ok": ok, "database": database, "storage": storage, "ocr": ocr, "scheduler": scheduler},
+                        status_code=200 if ok else 503)
+
+
 @app.get("/api/health")
 def health():
     try: import cv2; qr=True
     except ImportError: qr=False
-    return {"ok":True,"ocr":bool(shutil.which("tesseract")),"qr":qr,"storage":"SQLite",
+    return {"ok":True,"ocr":bool(shutil.which("tesseract")),"qr":qr,"storage":"PostgreSQL" if deployment.database_url else "SQLite",
             "scheduler":getattr(app.state, "scheduler_running", False)}
 
 
@@ -517,7 +603,57 @@ def storage_usage():
             FROM attachments a LEFT JOIN protected_files p ON p.id = a.id
             GROUP BY type ORDER BY type
         """).fetchall()
-    return {"attachments": [{"type": mime, "count": count, "bytes": size} for mime, count, size in rows]}
+        categories = db.execute("""
+            SELECT CASE
+                WHEN p.id IS NOT NULL THEN 'protected'
+                WHEN a.mime='application/pdf' AND o.origin='generated' THEN 'generated_pdf'
+                WHEN a.mime='application/pdf' AND o.origin='imported' THEN 'imported_pdf'
+                WHEN a.mime='application/pdf' THEN 'legacy_pdf'
+                WHEN a.mime LIKE 'image/%' AND o.origin='screenshot' THEN 'screenshot'
+                WHEN a.mime LIKE 'image/%' AND o.origin='enhanced' THEN 'enhanced_image'
+                WHEN a.mime LIKE 'image/%' AND o.origin='imported' THEN 'original_image'
+                WHEN a.mime LIKE 'image/%' THEN 'legacy_image'
+                ELSE 'other' END AS category, count(*), sum(length(a.payload))
+            FROM attachments a LEFT JOIN attachment_origins o ON o.id=a.id
+            LEFT JOIN protected_files p ON p.id=a.id
+            GROUP BY category ORDER BY category
+        """).fetchall()
+        if postgres(db):
+            row = db.execute("SELECT payload FROM app_state WHERE id=1").fetchone()
+            document_count = (len(json.loads(row[0]).get("captures", [])) if row else 0,)
+            database_bytes = db.execute("""
+                SELECT coalesce(sum(pg_total_relation_size(oid)), 0)::bigint
+                FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind='r'
+            """).fetchone()[0]
+        else:
+            document_count = db.execute("""
+                SELECT coalesce(json_array_length(payload, '$.captures'), 0)
+                FROM app_state WHERE id=1
+            """).fetchone()
+            database_bytes = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
+    prune_extractions()
+    workspace = current_workspace.get()
+    with _extraction_lock:
+        cache_entries = [result for key, (_, result) in _extraction_cache.items() if key[0] == workspace]
+        thumbnail_bytes = sum(len(result) for key, (_, result) in _thumbnail_cache.items() if key[0] == workspace)
+    return {
+        "attachments": [{"type": mime, "count": count, "bytes": size} for mime, count, size in rows],
+        "categories": [{"type": kind, "count": count, "bytes": size} for kind, count, size in categories],
+        "documentCount": document_count[0] if document_count else 0,
+        "attachmentBytes": sum(size for _, _, size in rows),
+        "databaseBytes": database_bytes,
+        "thumbnailBytes": thumbnail_bytes,
+        "extractionCacheEntries": len(cache_entries),
+        "extractionCacheBytes": sum(len(json.dumps(item, ensure_ascii=False).encode("utf-8")) for item in cache_entries),
+    }
+
+
+@app.post("/api/storage/clear-processing-cache")
+async def clear_processing_cache(request: Request):
+    if (await json_object(request)).get("confirmed") is not True:
+        raise HTTPException(400, "Confirm clearing the temporary processing cache")
+    invalidate_extractions()
+    return {"ok": True}
 
 
 @app.get("/api/notifications")
@@ -563,19 +699,27 @@ async def manage_push(operation: str, request: Request):
         raise HTTPException(400, str(error)) from error
     return {"ok": True}
 
+_state_validator_prefix = uuid.uuid4().hex
+
+
 @app.get("/api/state")
-def state():
+def state(request: Request):
+    user = current_session.get()
+    scope = user.user_id if user else "local"
     with conn() as db:
-        row=db.execute("SELECT (SELECT payload FROM app_state WHERE id=1), COALESCE((SELECT revision FROM workspace_revision WHERE id=1), 0)").fetchone()
-    snapshot=json.loads(row[0]) if row[0] else None
+        begin(db)
+        revision = workspace_revision(db)
+        validator = f'"{_state_validator_prefix}:{scope}:{revision}"'
+        headers = {"X-LifeGraph-Workspace": scope, "X-Workspace-Revision": str(revision),
+                   "Cache-Control": "no-store", "ETag": validator}
+        if request.headers.get("if-none-match") == validator:
+            return Response(status_code=304, headers=headers)
+        row = db.execute("SELECT payload FROM app_state WHERE id=1").fetchone()
+    snapshot = json.loads(row[0]) if row else None
     if snapshot:
         for capture in snapshot.get("captures",[]):
             vault.redact_capture(capture)
-    user = current_session.get()
-    return JSONResponse(snapshot, headers={
-        "X-LifeGraph-Workspace": user.user_id if user else "local",
-        "X-Workspace-Revision": str(row[1]), "Cache-Control": "no-store"
-    })
+    return JSONResponse(snapshot, headers=headers)
 
 RECORD_GROUPS = ("tasks", "captures", "transactions", "obligations", "payments", "events", "contacts")
 
@@ -783,7 +927,7 @@ async def save_state(request: Request, clear_attachments: bool = False):
     with conn() as db:
         if clear_attachments:
             ensure_tables(db)
-        db.execute("BEGIN IMMEDIATE")
+        begin(db, write=True)
         revision=workspace_revision(db)
         expected=request.headers.get("x-workspace-revision")
         if expected is not None and expected != str(revision):
@@ -835,6 +979,7 @@ async def save_state(request: Request, clear_attachments: bool = False):
 
 _extraction_jobs = {}
 _extraction_cache = OrderedDict()
+_thumbnail_cache = OrderedDict()
 _extraction_lock = Lock()
 _extraction_slots = BoundedSemaphore(2)
 _extraction_epoch = 0
@@ -842,6 +987,7 @@ OPEN_EXTRACTION_LIMIT = 6
 EXTRACTION_CACHE_TTL = 120
 EXTRACTION_CACHE_SIZE = 32
 EXTRACTION_CACHE_VALUE_BYTES = 128 * 1024
+THUMBNAIL_CACHE_SIZE = 64
 
 
 def invalidate_extractions():
@@ -849,17 +995,19 @@ def invalidate_extractions():
     workspace_key = current_workspace.get()
     with _extraction_lock:
         _extraction_epoch += 1
-        for key in list(_extraction_cache):
-            if key[0] == workspace_key:
-                del _extraction_cache[key]
+        for cache in (_extraction_cache, _thumbnail_cache):
+            for key in list(cache):
+                if key[0] == workspace_key:
+                    del cache[key]
 
 
 def prune_extractions():
     with _extraction_lock:
         now = monotonic()
-        for key, (expiry, _) in list(_extraction_cache.items()):
-            if expiry <= now:
-                del _extraction_cache[key]
+        for cache in (_extraction_cache, _thumbnail_cache):
+            for key, (expiry, _) in list(cache.items()):
+                if expiry <= now:
+                    del cache[key]
 
 
 def extraction_result(raw, mime, qr_only):
@@ -935,10 +1083,18 @@ async def store_file(request: Request):
     if file_id is not None and (not isinstance(file_id,str) or not re.fullmatch(r"[0-9a-f]{32}",file_id)):
         raise HTTPException(400,"Invalid upload identifier")
     raw,name,mime=await run_in_threadpool(get_file,body)
+    origin = body.get("origin")
+    permitted = ("imported", "generated") if mime == "application/pdf" else (
+        ("imported", "screenshot", "enhanced") if mime.startswith("image/") else ("imported",)
+    )
+    if origin is not None and origin not in permitted:
+        raise HTTPException(400, "Invalid attachment origin for this file type")
     file_id=file_id or uuid.uuid4().hex
     with conn() as db:
-        db.execute("BEGIN IMMEDIATE")
+        begin(db, write=True)
         result=db.execute("INSERT INTO attachments VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",(file_id,name,mime,raw))
+        if result.rowcount and origin:
+            db.execute("INSERT INTO attachment_origins VALUES(?,?)", (file_id, origin))
         if not result.rowcount:
             prior=db.execute("SELECT name,mime,payload FROM attachments WHERE id=?",(file_id,)).fetchone()
             if prior!=(name,mime,raw):
@@ -949,6 +1105,8 @@ async def store_file(request: Request):
 @app.get("/api/files/{id}")
 def get_attachment(id: str, preview: bool = False, thumbnail: bool = False):
     if thumbnail:
+        with _extraction_lock:
+            epoch = _extraction_epoch
         with conn() as db:
             row = db.execute("""SELECT mime,payload FROM attachments WHERE id=?
                                 AND mime IN ('image/png','image/jpeg','image/webp')
@@ -956,6 +1114,12 @@ def get_attachment(id: str, preview: bool = False, thumbnail: bool = False):
                              (id,)).fetchone()
         if not row:
             raise HTTPException(404, "Thumbnail unavailable")
+        key = (current_workspace.get(), id, sha256(row[1]).digest())
+        with _extraction_lock:
+            cached = _thumbnail_cache.get(key)
+            if cached and cached[0] > monotonic():
+                _thumbnail_cache.move_to_end(key)
+                return Response(cached[1], media_type="image/jpeg")
         try:
             with Image.open(io.BytesIO(row[1])) as original:
                 image = ImageOps.exif_transpose(original)
@@ -967,7 +1131,14 @@ def get_attachment(id: str, preview: bool = False, thumbnail: bool = False):
                 rgb.save(result, format="JPEG", quality=82)
         except (OSError, ValueError, Image.DecompressionBombError) as error:
             raise HTTPException(422, "Thumbnail could not be read") from error
-        return Response(result.getvalue(), media_type="image/jpeg")
+        preview_bytes = result.getvalue()
+        with _extraction_lock:
+            if epoch == _extraction_epoch:
+                _thumbnail_cache[key] = (monotonic() + EXTRACTION_CACHE_TTL, preview_bytes)
+                _thumbnail_cache.move_to_end(key)
+                while len(_thumbnail_cache) > THUMBNAIL_CACHE_SIZE:
+                    _thumbnail_cache.popitem(last=False)
+        return Response(preview_bytes, media_type="image/jpeg")
     with conn() as db: row=vault.read_attachment(db,id,current_session.get(),security.clock())
     if not row: raise HTTPException(404,"File not found")
     from urllib.parse import quote
@@ -977,7 +1148,7 @@ def get_attachment(id: str, preview: bool = False, thumbnail: bool = False):
 @app.delete("/api/files/{id}")
 def delete_file(id:str):
     with conn() as db:
-        db.execute("BEGIN IMMEDIATE")
+        begin(db, write=True)
         row=db.execute("SELECT payload FROM app_state WHERE id=1").fetchone()
         if row and id in attachment_ids(json.loads(row[0])):
             raise HTTPException(409,"Remove the capture before deleting its attachment")
@@ -988,7 +1159,7 @@ def delete_file(id:str):
 @app.delete("/api/files")
 def delete_all_files():
     with conn() as db:
-        db.execute("BEGIN IMMEDIATE")
+        begin(db, write=True)
         row=db.execute("SELECT payload FROM app_state WHERE id=1").fetchone()
         if row and attachment_ids(json.loads(row[0])):
             raise HTTPException(409,"Clear the workspace to delete attached files")
@@ -1049,6 +1220,7 @@ def studio_operation(body, inspect=False):
         data, mime = export_document(sources, body.get("pages"), body.get("options", {}), body.get("kind", "pdf"))
         return Response(data, media_type=mime)
     except StudioError as error:
+        log.info("event=pdf_studio_document_rejected")
         raise HTTPException(400, str(error)) from error
     except (RuntimeError, ValueError, OSError, TypeError) as error:
         raise HTTPException(400, "The document could not be processed. Check the sources and page settings.") from error
@@ -1068,5 +1240,24 @@ async def pdf_studio_export(request: Request):
 
 app.mount("/",StaticFiles(directory=ROOT/"frontend",html=True),name="frontend")
 if __name__=="__main__":
-    import uvicorn
-    uvicorn.run(app,host="127.0.0.1",port=int(os.environ.get("PORT","8000")),access_log=False)
+    import argparse
+    import getpass
+
+    parser = argparse.ArgumentParser(description="LifeOS service")
+    parser.add_argument("command", nargs="?", choices=("serve", "provision"), default="serve")
+    args = parser.parse_args()
+    if args.command == "provision":
+        username = input("Account name: ")
+        password = getpass.getpass("Password: ")
+        if password != getpass.getpass("Repeat password: "):
+            parser.exit(1, "Passwords do not match.\n")
+        try:
+            token = security.register(username, password)
+            security.revoke(security.session(token, touch=False))
+        except AccessError as error:
+            parser.exit(1, f"{error}\n")
+        print("Account provisioned.")
+    else:
+        import uvicorn
+        uvicorn.run(app, host=os.environ.get("LIFEGRAPH_HOST", "127.0.0.1"),
+                    port=int(os.environ.get("PORT", "8000")), access_log=False, proxy_headers=False)

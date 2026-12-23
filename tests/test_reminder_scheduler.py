@@ -48,6 +48,22 @@ class Scheduler(unittest.TestCase):
         self.service.tick()
         return self.service.feed()
 
+    def test_idle_tick_reuses_scan_only_for_unchanged_minute_and_payload(self):
+        from unittest.mock import patch
+
+        self.task("Future", "2027-01-11")
+        self.save()
+        with patch.object(self.service.calendar, "call", wraps=self.service.calendar.call) as call:
+            self.service.tick()
+            self.service.tick()
+            self.assertEqual(call.call_count, 1)
+            self.task("Due now", "2027-01-10")
+            self.save()
+            self.service.tick()
+            self.assertEqual(call.call_count, 2)
+        self.assertEqual([row["title"] for row in self.service.feed()["events"]], ["Due now"])
+        self.assertEqual(len(self.tick("2027-01-11T09:00")["events"]), 2)
+
     def test_one_time_restart_acknowledgment_and_untouched_workspace(self):
         notes = self.task("Board notes", "2027-01-10", source="whiteboard-a")
         self.save()

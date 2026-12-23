@@ -190,6 +190,35 @@ def check(url):
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (width, "search")
             page.keyboard.press("Escape")
             print(f"Responsive routes and search passed at {width}px", flush=True)
+        state = page.request.get(url + "/api/state").json()
+        state["obligations"].extend({
+            "id": f"benchmark-bill-{index}", "title": f"Synthetic follow-up {index:02}",
+            "status": "pending", "direction": "outgoing", "amount": 100,
+        } for index in range(35))
+        saved = page.request.put(url + "/api/state", data=state)
+        assert saved.ok, saved.text()
+        page.reload()
+        page.locator('.sidebar [data-action="nav:money"]').click()
+        expect(page.get_by_role("navigation", name="Result pages")).to_be_visible()
+        expect(page.locator("main .rowitem")).to_have_count(30)
+        page.get_by_role("button", name="Next page").click()
+        expect(page.get_by_role("button", name="Previous page")).to_be_visible()
+        assert 0 < page.locator("main .rowitem").count() < 30
+        page.get_by_role("button", name="Previous page").click()
+        expect(page.locator("main .rowitem")).to_have_count(30)
+        page.locator('.sidebar [data-action="nav:settings"]').click()
+        page.get_by_role("button", name="Storage usage").click()
+        expect(page.get_by_text("saved documents", exact=False)).to_be_visible()
+        page.get_by_role("button", name="Clear temporary processing cache").click()
+        page.get_by_role("button", name="Confirm clearing cache").click()
+        expect(page.get_by_text("0 temporary OCR entries", exact=False)).to_be_visible()
+        print("Financial pagination and confirmed storage cache cleanup passed", flush=True)
+        page.evaluate("async () => (await import('/js/api.js')).api('/state')")
+        with page.expect_response(lambda response: response.url.endswith("/api/state")) as unchanged:
+            state_count = page.evaluate("async () => (await (await import('/js/api.js')).api('/state')).obligations.length")
+        assert unchanged.value.status == 304
+        assert state_count == len(state["obligations"])
+        print("Conditional state read reused the complete snapshot", flush=True)
         assert not errors, errors
         browser.close()
 

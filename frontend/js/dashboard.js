@@ -1,6 +1,10 @@
 import {nextReminder,hasReminder} from './action-engine.js';
 ﻿import {addDays,isOpenTask} from './domain.js';
 
+export function recentCaptures(state) {
+ return [...state.captures].sort((a,b)=>String(b.created||'').localeCompare(String(a.created||'')));
+}
+
 export function dashboardData(state,today) {
  const open=state.tasks.filter(isOpenTask);
  const ordered=rows=>[...rows].sort((a,b)=>a.due.localeCompare(b.due));
@@ -13,7 +17,7 @@ export function dashboardData(state,today) {
   recurring:ordered(open.filter(t=>hasReminder(state,'tasks',t)&&(t.repeat>0||t.automation?.recurrence==='monthly')).map(t=>({...t,due:nextReminder(t,today)})).filter(t=>t.due)),
   deadlines:[0,1,2,3,4,5,6].map(n=>addDays(today,n)).map(date=>[date,open.filter(t=>t.due===date).length]),
   paymentDrafts,
-  captures:[...state.captures].sort((a,b)=>String(b.created||'').localeCompare(String(a.created||''))),
+  captures:recentCaptures(state),
   events:[...state.events].filter(e=>e.date&&e.date<=today).sort((a,b)=>b.date.localeCompare(a.date))
  };
 }
